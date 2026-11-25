@@ -85,6 +85,14 @@ static u8_t flags;
 static u8_t recv_flags;
 static struct pbuf *recv_data;
 
+#if LWIP_TCP_TW_REOPEN
+/* Set when the segment being processed removed a TIME-WAIT pcb to reopen its
+   connection; tw_reopen_iss is then that pcb's snd_nxt, the lowest initial
+   sequence number tcp_listen_input() may give the new connection. */
+static u8_t tw_reopened;
+static u32_t tw_reopen_iss;
+#endif /* LWIP_TCP_TW_REOPEN */
+
 struct tcp_pcb *tcp_input_pcb;
 
 /* Forward declarations. */
@@ -94,6 +102,9 @@ static void tcp_parseopt(struct tcp_pcb *pcb);
 
 static void tcp_listen_input(struct tcp_pcb_listen *pcb);
 static void tcp_timewait_input(struct tcp_pcb *pcb);
+#if LWIP_TCP_TW_REOPEN
+static int tcp_timewait_reopen(struct tcp_pcb *pcb);
+#endif /* LWIP_TCP_TW_REOPEN */
 
 static int tcp_input_delayed_close(struct tcp_pcb *pcb);
 
@@ -284,6 +295,9 @@ tcp_input(struct pbuf *p, struct netif *inp)
   }
 
   if (pcb == NULL) {
+#if LWIP_TCP_TW_REOPEN
+    tw_reopened = 0;
+#endif /* LWIP_TCP_TW_REOPEN */
     /* If it did not go to an active connection, we check the connections
        in the TIME-WAIT state. */
     for (pcb = tcp_tw_pcbs; pcb != NULL; pcb = pcb->next) {
@@ -299,6 +313,14 @@ tcp_input(struct pbuf *p, struct netif *inp)
           pcb->local_port == tcphdr->dest &&
           ip_addr_eq(&pcb->remote_ip, ip_current_src_addr()) &&
           ip_addr_eq(&pcb->local_ip, ip_current_dest_addr())) {
+#if LWIP_TCP_TW_REOPEN
+        if (tcp_timewait_reopen(pcb)) {
+          /* The pcb is gone: the SYN is a connection request for the
+             listeners below. */
+          pcb = NULL;
+          break;
+        }
+#endif /* LWIP_TCP_TW_REOPEN */
         /* We don't really care enough to move this PCB to the front
            of the list since we are not very likely to receive that
            many segments for connections in TIME-WAIT. */
@@ -684,6 +706,14 @@ tcp_listen_input(struct tcp_pcb_listen *pcb)
     npcb->rcv_nxt = seqno + 1;
     npcb->rcv_ann_right_edge = npcb->rcv_nxt;
     iss = tcp_next_iss(npcb);
+#if LWIP_TCP_TW_REOPEN
+    /* Reopened from TIME-WAIT: start above every sequence number the old
+       connection used, so the peer cannot take an old duplicate of ours for
+       new data (RFC 1122 4.2.2.13). */
+    if (tw_reopened && TCP_SEQ_LT(iss, tw_reopen_iss)) {
+      iss = tw_reopen_iss;
+    }
+#endif /* LWIP_TCP_TW_REOPEN */
     npcb->snd_wl2 = iss;
     npcb->snd_nxt = iss;
     npcb->lastack = iss;
@@ -731,6 +761,38 @@ tcp_listen_input(struct tcp_pcb_listen *pcb)
   }
   return;
 }
+
+#if LWIP_TCP_TW_REOPEN
+/**
+ * Called by tcp_input() for a segment that matches a connection in TIME_WAIT,
+ * before tcp_timewait_input(). A plain SYN whose sequence number is above the
+ * end of the old connection reopens it, as RFC 1122 4.2.2.13 allows and BSD
+ * does: the pcb is removed, as on expiry, and the SYN goes on to the
+ * listeners. Its snd_nxt is kept for tcp_listen_input(), which starts the new
+ * connection at it or above. Any other segment, an older SYN included, may
+ * belong to the old connection and is left to tcp_timewait_input().
+ *
+ * @param pcb the TIME_WAIT tcp_pcb that matches the segment
+ * @return 1 if the pcb was removed and freed, 0 if it was left alone
+ *
+ * @note the segment which arrived is saved in global variables, therefore only the pcb
+ *       involved is passed as a parameter to this function
+ */
+static int
+tcp_timewait_reopen(struct tcp_pcb *pcb)
+{
+  if ((flags & TCP_FLAGS) != TCP_SYN || !TCP_SEQ_GT(seqno, pcb->rcv_nxt)) {
+    return 0;
+  }
+  LWIP_DEBUGF(TCP_DEBUG, ("tcp_timewait_reopen: SYN %"U16_F" -> %"U16_F" reopens a TIME-WAIT connection\n",
+                          tcphdr->src, tcphdr->dest));
+  tw_reopen_iss = pcb->snd_nxt;
+  tw_reopened = 1;
+  tcp_pcb_remove(&tcp_tw_pcbs, pcb);
+  tcp_free(pcb);
+  return 1;
+}
+#endif /* LWIP_TCP_TW_REOPEN */
 
 /**
  * Called by tcp_input() when a segment arrives for a connection in

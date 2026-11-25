@@ -1358,6 +1358,21 @@
 #endif
 
 /**
+ * LWIP_TCP_TW_REOPEN==1: let a new SYN reopen a connection in TIME-WAIT (fork
+ * addition), as RFC 1122 4.2.2.13 allows and BSD and Linux do. Without it, a
+ * SYN that matches a TIME-WAIT pcb gets an ACK (a RST when it is in window) and
+ * the client's RST is ignored (RFC 1337), so a client that reuses its port
+ * within 2 * TCP_MSL of a server-side close cannot connect until the pcb
+ * expires. Only a plain SYN whose sequence number is above the end of the old
+ * connection reopens it, and the new connection's initial sequence number is
+ * placed above every one the old connection used. Any other segment, an older
+ * SYN included, gets TIME-WAIT's usual answer.
+ */
+#if !defined LWIP_TCP_TW_REOPEN || defined __DOXYGEN__
+#define LWIP_TCP_TW_REOPEN              0
+#endif
+
+/**
  * LWIP_TCP_MAX_SACK_NUM: The maximum number of SACK values to include in TCP segments.
  * Must be at least 1, but is only used if LWIP_TCP_SACK_OUT is enabled.
  * NOTE: Even though we never send more than 3 or 4 SACK ranges in a single segment
