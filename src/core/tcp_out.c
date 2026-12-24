@@ -2004,6 +2004,8 @@ tcp_rexmit_fast(struct tcp_pcb *pcb)
 
       pcb->cwnd = pcb->ssthresh + 3 * pcb->mss;
       tcp_set_flags(pcb, TF_INFR);
+      /* NewReno: recovery lasts until everything sent so far is acknowledged */
+      pcb->recover = pcb->snd_nxt;
 
       /* Reset the retransmission timer to prevent immediate rto retransmissions */
       pcb->rtime = 0;

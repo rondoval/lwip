@@ -307,6 +307,7 @@ struct tcp_pcb {
   /* fast retransmit/recovery */
   u8_t dupacks;
   u32_t lastack; /* Highest acknowledged seqno. */
+  u32_t recover; /* NewReno (RFC 6582): snd_nxt when fast recovery was entered */
 
   /* congestion avoidance/control variables */
   tcpwnd_size_t cwnd;
