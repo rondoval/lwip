@@ -1311,7 +1311,10 @@ tcp_slowtmr_start:
         }
 
         if (pcb->rtime >= pcb->rto) {
-          /* Time for a retransmission. */
+          /* Time for a retransmission. The timer takes over from fast
+             recovery: everything goes back to the unsent queue, a partial
+             ACK must not retransmit on top of that. */
+          tcp_clear_flags(pcb, TF_INFR);
           LWIP_DEBUGF(TCP_RTO_DEBUG, ("tcp_slowtmr: rtime %"S16_F
                                       " pcb->rto %"S16_F"\n",
                                       pcb->rtime, pcb->rto));

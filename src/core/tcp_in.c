@@ -1302,14 +1302,21 @@ tcp_receive(struct tcp_pcb *pcb)
     } else if (TCP_SEQ_BETWEEN(ackno, pcb->lastack + 1, pcb->snd_nxt)) {
       /* We come here when the ACK acknowledges new data. */
       tcpwnd_size_t acked;
+      u8_t partial_ack = 0;
 
-      /* Reset the "IN Fast Retransmit" flag, since we are no longer
-         in fast retransmit. Also reset the congestion window to the
-         slow start threshold. */
+      /* NewReno (RFC 6582): an ACK that does not cover everything sent
+         before fast recovery began is a partial ACK - the next segment is
+         lost too. Stay in recovery and retransmit it (below, once the
+         acknowledged segments are off the queue). A full ACK ends recovery
+         and deflates the congestion window to the slow start threshold. */
       if (pcb->flags & TF_INFR) {
-        tcp_clear_flags(pcb, TF_INFR);
-        pcb->cwnd = pcb->ssthresh;
-        pcb->bytes_acked = 0;
+        if (TCP_SEQ_LT(ackno, pcb->recover)) {
+          partial_ack = 1;
+        } else {
+          tcp_clear_flags(pcb, TF_INFR);
+          pcb->cwnd = pcb->ssthresh;
+          pcb->bytes_acked = 0;
+        }
       }
 
       /* Reset the number of retransmissions. */
@@ -1336,7 +1343,21 @@ tcp_receive(struct tcp_pcb *pcb)
 
       /* Update the congestion control variables (cwnd and
          ssthresh). */
-      if (pcb->state >= ESTABLISHED) {
+      if (partial_ack) {
+        /* RFC 6582 3.2 step 3: deflate the window by the amount
+           acknowledged, give one segment back if at least one was. */
+        if (pcb->cwnd > acked) {
+          pcb->cwnd = (tcpwnd_size_t)(pcb->cwnd - acked);
+        } else {
+          pcb->cwnd = 0;
+        }
+        if (acked >= pcb->mss) {
+          TCP_WND_INC(pcb->cwnd, pcb->mss);
+        }
+        if (pcb->cwnd < pcb->mss) {
+          pcb->cwnd = pcb->mss;
+        }
+      } else if (pcb->state >= ESTABLISHED) {
         if (pcb->cwnd < pcb->ssthresh) {
           tcpwnd_size_t increase;
           /* limit to 1 SMSS segment during period following RTO */
@@ -1393,6 +1414,13 @@ tcp_receive(struct tcp_pcb *pcb)
             tcp_split_unsent_seg(pcb, (u16_t)acked_prefix) == ERR_OK) {
           pcb->unsent = tcp_free_acked_segments(pcb, pcb->unsent, "unsent", pcb->unacked);
         }
+      }
+
+      /* Partial ACK: the head of the unacked queue is the next hole.
+         tcp_rexmit moves it to the unsent queue, tcp_output sends it when
+         tcp_input is done with this segment. */
+      if (partial_ack) {
+        tcp_rexmit(pcb);
       }
 
       /* If there's nothing left to acknowledge, stop the retransmit
