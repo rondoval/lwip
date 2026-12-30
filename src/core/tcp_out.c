@@ -1981,7 +1981,12 @@ tcp_rexmit_fast(struct tcp_pcb *pcb)
 {
   LWIP_ASSERT("tcp_rexmit_fast: invalid pcb", pcb != NULL);
 
-  if (pcb->unacked != NULL && !(pcb->flags & TF_INFR)) {
+  /* No fast retransmit until everything a timeout requeued is acknowledged,
+     and something sent after it too: the receiver may hold many of those
+     segments already, and answers each with a duplicate ACK that signals no
+     loss (RFC 6582, section 3.2, step 2 and section 4). */
+  if (pcb->unacked != NULL && !(pcb->flags & (TF_INFR | TF_RTO)) &&
+      pcb->lastack != pcb->rto_end) {
     /* This is fast retransmit. Retransmit the first unacked segment. */
     LWIP_DEBUGF(TCP_FR_DEBUG,
                 ("tcp_receive: dupacks %"U16_F" (%"U32_F

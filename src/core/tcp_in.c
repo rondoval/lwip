@@ -1425,9 +1425,9 @@ tcp_receive(struct tcp_pcb *pcb)
 
       /* If there's nothing left to acknowledge, stop the retransmit
          timer, otherwise reset it to start again. A partial ACK leaves it
-         running since the fast retransmit (the "Impatient" variant of
-         RFC 6582): recovery repairs one hole per round trip, so a long list
-         of holes is faster to repair by a timeout and slow start. */
+         running since the fast retransmit (close to what RFC 3782 calls the
+         "Impatient" variant): recovery repairs one hole per round trip, so a
+         long list of holes is faster to repair by a timeout and slow start. */
       if (!partial_ack) {
         if (pcb->unacked == NULL) {
           pcb->rtime = -1;
