@@ -711,6 +711,160 @@ START_TEST(test_tcp_fast_rexmit_wraparound)
 }
 END_TEST
 
+/** Set up an established connection with num_segs full segments in flight and
+ * take it into fast recovery with 3 duplicate ACKs. */
+static struct tcp_pcb *
+test_tcp_enter_fast_recovery(struct netif *netif, struct test_tcp_txcounters *txcounters,
+                             struct test_tcp_counters *counters, u16_t num_segs)
+{
+  struct tcp_pcb *pcb;
+  struct pbuf *p;
+  err_t err;
+  u16_t i;
+
+  test_tcp_init_netif(netif, txcounters, &test_local_ip, &test_netmask);
+  memset(counters, 0, sizeof(*counters));
+
+  pcb = test_tcp_new_counters_pcb(counters);
+  EXPECT_RETX(pcb != NULL, NULL);
+  tcp_set_state(pcb, ESTABLISHED, &test_local_ip, &test_remote_ip, TEST_LOCAL_PORT, TEST_REMOTE_PORT);
+  pcb->mss = TCP_MSS;
+  /* start in congestion avoidance with the whole window open */
+  pcb->cwnd = pcb->snd_wnd;
+  pcb->ssthresh = pcb->cwnd;
+
+  for (i = 0; i < num_segs; i++) {
+    err = tcp_write(pcb, &tx_data[i * TCP_MSS], TCP_MSS, TCP_WRITE_FLAG_COPY);
+    EXPECT_RETX(err == ERR_OK, NULL);
+  }
+  err = tcp_output(pcb);
+  EXPECT_RETX(err == ERR_OK, NULL);
+  EXPECT_RETX(txcounters->num_tx_calls == num_segs, NULL);
+  EXPECT_RETX(pcb->unsent == NULL, NULL);
+  memset(txcounters, 0, sizeof(*txcounters));
+
+  for (i = 0; i < 3; i++) {
+    p = tcp_create_rx_segment(pcb, NULL, 0, 0, 0, TCP_ACK);
+    EXPECT_RETX(p != NULL, NULL);
+    test_tcp_input(p, netif);
+  }
+  EXPECT_RETX(txcounters->num_tx_calls == 1, NULL);
+  EXPECT_RETX(pcb->flags & TF_INFR, NULL);
+  EXPECT_RETX(pcb->rtime == 0, NULL);
+  memset(txcounters, 0, sizeof(*txcounters));
+  return pcb;
+}
+
+/** Input an ACK for the next num_segs segments and return the number of
+ * segments sent in response. The sequence number (host byte order) of the
+ * first one is stored in seqno. */
+static u32_t
+test_tcp_ack_segs(struct tcp_pcb *pcb, struct netif *netif,
+                  struct test_tcp_txcounters *txcounters, u16_t num_segs, u32_t *seqno)
+{
+  struct pbuf *p;
+  struct tcp_hdr tcphdr;
+  u32_t num_tx_calls;
+
+  memset(txcounters, 0, sizeof(*txcounters));
+  txcounters->copy_tx_packets = 1;
+  p = tcp_create_rx_segment(pcb, NULL, 0, 0, num_segs * TCP_MSS, TCP_ACK);
+  EXPECT_RETX(p != NULL, 0);
+  test_tcp_input(p, netif);
+  num_tx_calls = txcounters->num_tx_calls;
+  *seqno = 0;
+  if (txcounters->tx_packets != NULL) {
+    EXPECT(pbuf_copy_partial(txcounters->tx_packets, &tcphdr, 20, 20) == 20);
+    *seqno = lwip_ntohl(tcphdr.seqno);
+    pbuf_free(txcounters->tx_packets);
+  }
+  memset(txcounters, 0, sizeof(*txcounters));
+  return num_tx_calls;
+}
+
+/** Several segments of one window are lost: every partial ACK must retransmit
+ * the next hole and stay in fast recovery, a full ACK must end it. */
+START_TEST(test_tcp_fast_recovery_partial_ack)
+{
+  struct netif netif;
+  struct test_tcp_txcounters txcounters;
+  struct test_tcp_counters counters;
+  struct tcp_pcb *pcb;
+  u32_t iss, seqno;
+  LWIP_UNUSED_ARG(_i);
+
+  pcb = test_tcp_enter_fast_recovery(&netif, &txcounters, &counters, 8);
+  EXPECT_RET(pcb != NULL);
+  iss = pcb->lastack;
+  EXPECT(pcb->ssthresh == TCP_WND / 2);
+  EXPECT(pcb->cwnd == pcb->ssthresh + 3 * TCP_MSS);
+
+  /* 0 and 1 arrived, 2 is the next hole. cwnd shrinks by the amount
+     acknowledged and gets one segment back */
+  EXPECT(test_tcp_ack_segs(pcb, &netif, &txcounters, 2, &seqno) == 1);
+  EXPECT(seqno == iss + 2 * TCP_MSS);
+  EXPECT(pcb->flags & TF_INFR);
+  EXPECT(pcb->cwnd == pcb->ssthresh + 2 * TCP_MSS);
+
+  /* 2 and 3 arrived, 4 is the next hole */
+  EXPECT(test_tcp_ack_segs(pcb, &netif, &txcounters, 2, &seqno) == 1);
+  EXPECT(seqno == iss + 4 * TCP_MSS);
+  EXPECT(pcb->flags & TF_INFR);
+  EXPECT(pcb->cwnd == pcb->ssthresh + 1 * TCP_MSS);
+  EXPECT(pcb->unsent == NULL);
+
+  /* everything arrived */
+  EXPECT(test_tcp_ack_segs(pcb, &netif, &txcounters, 4, &seqno) == 0);
+  EXPECT(!(pcb->flags & TF_INFR));
+  EXPECT(pcb->cwnd == pcb->ssthresh);
+  EXPECT(pcb->unacked == NULL);
+  EXPECT(pcb->rtime == -1);
+
+  /* make sure the pcb is freed */
+  EXPECT_RET(MEMP_STATS_GET(used, MEMP_TCP_PCB) == 1);
+  tcp_abort(pcb);
+  EXPECT_RET(MEMP_STATS_GET(used, MEMP_TCP_PCB) == 0);
+}
+END_TEST
+
+/** Partial ACKs must not restart the retransmission timer: with one hole
+ * repaired per round trip, a long list of holes has to end in a timeout. */
+START_TEST(test_tcp_fast_recovery_rto)
+{
+  struct netif netif;
+  struct test_tcp_txcounters txcounters;
+  struct test_tcp_counters counters;
+  struct tcp_pcb *pcb;
+  u32_t seqno;
+  int i;
+  LWIP_UNUSED_ARG(_i);
+
+  pcb = test_tcp_enter_fast_recovery(&netif, &txcounters, &counters, 10);
+  EXPECT_RET(pcb != NULL);
+
+  /* one partial ACK per timer tick, until the timeout strikes */
+  for (i = 1; i < 10; i++) {
+    tcp_slowtmr();
+    if (pcb->flags & TF_RTO) {
+      break;
+    }
+    EXPECT(pcb->rtime == i);
+    EXPECT(test_tcp_ack_segs(pcb, &netif, &txcounters, 1, &seqno) == 1);
+    EXPECT(pcb->flags & TF_INFR);
+    EXPECT(pcb->rtime == i);
+  }
+  EXPECT(i == LWIP_TCP_RTO_TIME / TCP_SLOW_INTERVAL);
+  EXPECT(pcb->flags & TF_RTO);
+  EXPECT(!(pcb->flags & TF_INFR));
+  EXPECT(pcb->cwnd == TCP_MSS);
+
+  /* make sure the pcb is freed */
+  EXPECT_RET(MEMP_STATS_GET(used, MEMP_TCP_PCB) == 1);
+  tcp_abort(pcb);
+  EXPECT_RET(MEMP_STATS_GET(used, MEMP_TCP_PCB) == 0);
+}
+END_TEST
+
 /** Send data with sequence numbers that wrap around the u32_t range.
  * Then, provoke RTO retransmission and check that all
  * segment lists are still properly sorted. */
@@ -1683,6 +1837,8 @@ tcp_suite(void)
     TESTFUNC(test_tcp_malformed_header),
     TESTFUNC(test_tcp_fast_retx_recover),
     TESTFUNC(test_tcp_fast_rexmit_wraparound),
+    TESTFUNC(test_tcp_fast_recovery_partial_ack),
+    TESTFUNC(test_tcp_fast_recovery_rto),
     TESTFUNC(test_tcp_rto_rexmit_wraparound),
     TESTFUNC(test_tcp_tx_full_window_lost_from_unacked),
     TESTFUNC(test_tcp_tx_full_window_lost_from_unsent),
