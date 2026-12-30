@@ -865,6 +865,74 @@ START_TEST(test_tcp_fast_recovery_rto)
 }
 END_TEST
 
+/** After a timeout, the receiver answers every resent segment it already holds
+ * with a duplicate ACK. Those must not start a fast retransmit, neither while
+ * the resent segments are being acknowledged nor right after the last one. */
+START_TEST(test_tcp_no_fast_rexmit_after_rto)
+{
+  struct netif netif;
+  struct test_tcp_txcounters txcounters;
+  struct test_tcp_counters counters;
+  struct tcp_pcb *pcb;
+  struct pbuf *p;
+  tcpwnd_size_t ssthresh;
+  u32_t seqno;
+  int i;
+  LWIP_UNUSED_ARG(_i);
+
+  pcb = test_tcp_enter_fast_recovery(&netif, &txcounters, &counters, 8);
+  EXPECT_RET(pcb != NULL);
+
+  pcb->rtime = pcb->rto;
+  tcp_slowtmr();
+  EXPECT(pcb->flags & TF_RTO);
+  EXPECT(!(pcb->flags & TF_INFR));
+  ssthresh = pcb->ssthresh;
+
+  /* one hole filled, then duplicate ACKs for resent segments */
+  test_tcp_ack_segs(pcb, &netif, &txcounters, 2, &seqno);
+  EXPECT(pcb->flags & TF_RTO);
+  for (i = 0; i < 4; i++) {
+    p = tcp_create_rx_segment(pcb, NULL, 0, 0, 0, TCP_ACK);
+    EXPECT_RET(p != NULL);
+    test_tcp_input(p, &netif);
+  }
+  EXPECT(pcb->dupacks == 4);
+  EXPECT(!(pcb->flags & TF_INFR));
+  EXPECT(pcb->ssthresh == ssthresh);
+
+  /* everything requeued is acknowledged, new data is in flight, and the last
+     duplicate ACKs arrive */
+  EXPECT(tcp_write(pcb, tx_data, TCP_MSS, TCP_WRITE_FLAG_COPY) == ERR_OK);
+  EXPECT(tcp_write(pcb, tx_data, TCP_MSS, TCP_WRITE_FLAG_COPY) == ERR_OK);
+  test_tcp_ack_segs(pcb, &netif, &txcounters, 6, &seqno);
+  EXPECT(!(pcb->flags & TF_RTO));
+  EXPECT(pcb->unacked != NULL);
+  for (i = 0; i < 4; i++) {
+    p = tcp_create_rx_segment(pcb, NULL, 0, 0, 0, TCP_ACK);
+    EXPECT_RET(p != NULL);
+    test_tcp_input(p, &netif);
+  }
+  EXPECT(!(pcb->flags & TF_INFR));
+  EXPECT(pcb->ssthresh == ssthresh);
+
+  /* new data acknowledged: duplicate ACKs signal a loss again */
+  test_tcp_ack_segs(pcb, &netif, &txcounters, 1, &seqno);
+  EXPECT(pcb->unacked != NULL);
+  for (i = 0; i < 3; i++) {
+    p = tcp_create_rx_segment(pcb, NULL, 0, 0, 0, TCP_ACK);
+    EXPECT_RET(p != NULL);
+    test_tcp_input(p, &netif);
+  }
+  EXPECT(pcb->flags & TF_INFR);
+
+  /* make sure the pcb is freed */
+  EXPECT_RET(MEMP_STATS_GET(used, MEMP_TCP_PCB) == 1);
+  tcp_abort(pcb);
+  EXPECT_RET(MEMP_STATS_GET(used, MEMP_TCP_PCB) == 0);
+}
+END_TEST
+
 /** Send data with sequence numbers that wrap around the u32_t range.
  * Then, provoke RTO retransmission and check that all
  * segment lists are still properly sorted. */
@@ -1839,6 +1907,7 @@ tcp_suite(void)
     TESTFUNC(test_tcp_fast_rexmit_wraparound),
     TESTFUNC(test_tcp_fast_recovery_partial_ack),
     TESTFUNC(test_tcp_fast_recovery_rto),
+    TESTFUNC(test_tcp_no_fast_rexmit_after_rto),
     TESTFUNC(test_tcp_rto_rexmit_wraparound),
     TESTFUNC(test_tcp_tx_full_window_lost_from_unacked),
     TESTFUNC(test_tcp_tx_full_window_lost_from_unsent),
