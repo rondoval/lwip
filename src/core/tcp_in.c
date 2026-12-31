@@ -2135,10 +2135,12 @@ tcp_parseopt(struct tcp_pcb *pcb)
             }
             pcb->rcv_scale = TCP_RCV_SCALE;
             tcp_set_flags(pcb, TF_WND_SCALE);
+#if !LWIP_TCP_RCV_WND_GROW /* else tcp_rcv_wnd_grow() enlarges it when needed */
             /* window scaling is enabled, we can use the full receive window */
             LWIP_ASSERT("window not at default value", pcb->rcv_wnd == TCPWND_MIN16(TCP_WND));
             LWIP_ASSERT("window not at default value", pcb->rcv_ann_wnd == TCPWND_MIN16(TCP_WND));
             pcb->rcv_wnd = pcb->rcv_ann_wnd = TCP_WND;
+#endif
           }
           break;
 #endif /* LWIP_WND_SCALE */

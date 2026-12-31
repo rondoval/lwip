@@ -997,7 +997,14 @@ tcp_recved(struct tcp_pcb *pcb, u16_t len)
    * watermark is TCP_WND/4), then send an explicit update now.
    * Otherwise wait for a packet to be sent in the normal course of
    * events (or more window to be available later) */
+#if LWIP_TCP_RCV_WND_GROW
+  /* A threshold made for the full window may never be reached with a small
+   * one: the peer would stop at the window's edge and wait for its persist
+   * timer. */
+  if (wnd_inflation >= LWIP_MIN(TCP_WND_UPDATE_THRESHOLD, pcb->rcv_wnd_max / 4)) {
+#else
   if (wnd_inflation >= TCP_WND_UPDATE_THRESHOLD) {
+#endif
     tcp_ack_now(pcb);
     tcp_output(pcb);
   }
@@ -1005,6 +1012,37 @@ tcp_recved(struct tcp_pcb *pcb, u16_t len)
   LWIP_DEBUGF(TCP_DEBUG, ("tcp_recved: received %"U16_F" bytes, wnd %"TCPWNDSIZE_F" (%"TCPWNDSIZE_F").\n",
                           len, pcb->rcv_wnd, (u16_t)(TCP_WND_MAX(pcb) - pcb->rcv_wnd)));
 }
+
+#if LWIP_TCP_RCV_WND_GROW
+/**
+ * @ingroup tcp_raw
+ * Double the receive window of a connection, up to TCP_WND. For an
+ * application that reads faster than the window lets the peer send.
+ * Call it before the tcp_recved() for the data just read: that call announces
+ * the larger window. Does nothing when the peer does not support window
+ * scaling, as the initial window is then the largest that can be announced.
+ *
+ * @param pcb the tcp_pcb whose window is to grow
+ */
+void
+tcp_rcv_wnd_grow(struct tcp_pcb *pcb)
+{
+  tcpwnd_size_t more;
+
+  LWIP_ASSERT_CORE_LOCKED();
+
+  LWIP_ERROR("tcp_rcv_wnd_grow: invalid pcb", pcb != NULL, return);
+
+  if (!(pcb->flags & TF_WND_SCALE)) {
+    return;
+  }
+  more = LWIP_MIN(pcb->rcv_wnd_max, TCP_WND - pcb->rcv_wnd_max);
+  /* Both by the same amount: tcp_close() takes a difference between them for
+   * data the application has not read, and resets the connection. */
+  pcb->rcv_wnd_max += more;
+  pcb->rcv_wnd += more;
+}
+#endif /* LWIP_TCP_RCV_WND_GROW */
 
 /**
  * Allocate a new local TCP port.
@@ -1153,7 +1191,11 @@ tcp_connect(struct tcp_pcb *pcb, const ip_addr_t *ipaddr, u16_t port,
   pcb->snd_lbb = iss - 1;
   /* Start with a window that does not need scaling. When window scaling is
      enabled and used, the window is enlarged when both sides agree on scaling. */
+#if LWIP_TCP_RCV_WND_GROW
+  pcb->rcv_wnd = pcb->rcv_ann_wnd = pcb->rcv_wnd_max = TCP_WND_INITIAL;
+#else
   pcb->rcv_wnd = pcb->rcv_ann_wnd = TCPWND_MIN16(TCP_WND);
+#endif
   pcb->rcv_ann_right_edge = pcb->rcv_nxt;
   pcb->snd_wnd = TCP_WND;
   /* As initial send MSS, we use TCP_MSS but limit it to 536.
@@ -1933,7 +1975,11 @@ tcp_alloc(u8_t prio)
     pcb->snd_buf = TCP_SND_BUF;
     /* Start with a window that does not need scaling. When window scaling is
        enabled and used, the window is enlarged when both sides agree on scaling. */
+#if LWIP_TCP_RCV_WND_GROW
+    pcb->rcv_wnd = pcb->rcv_ann_wnd = pcb->rcv_wnd_max = TCP_WND_INITIAL;
+#else
     pcb->rcv_wnd = pcb->rcv_ann_wnd = TCPWND_MIN16(TCP_WND);
+#endif
     pcb->ttl = TCP_TTL;
     /* As initial send MSS, we use TCP_MSS but limit it to 536.
        The send MSS is updated when an MSS option is received. */

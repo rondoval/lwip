@@ -1552,6 +1552,27 @@
 #endif
 
 /**
+ * LWIP_TCP_RCV_WND_GROW==1: start every connection with a receive window of
+ * TCP_WND_INITIAL and let the application enlarge it, up to TCP_WND, with
+ * tcp_rcv_wnd_grow() (fork addition). A connection whose data nobody reads
+ * can then pin no more than its small window. The window never shrinks. A
+ * peer that does not support window scaling stays at the initial window.
+ * Needs LWIP_WND_SCALE.
+ */
+#if !defined LWIP_TCP_RCV_WND_GROW || defined __DOXYGEN__
+#define LWIP_TCP_RCV_WND_GROW           0
+#endif
+
+/**
+ * TCP_WND_INITIAL: the receive window a connection starts with when
+ * LWIP_TCP_RCV_WND_GROW==1. The default is the most a SYN can announce, in
+ * whole units of the window scale so that later segments announce no less.
+ */
+#if !defined TCP_WND_INITIAL || defined __DOXYGEN__
+#define TCP_WND_INITIAL                 LWIP_MIN(TCP_WND, (0xFFFFU & ~((1U << TCP_RCV_SCALE) - 1U)))
+#endif
+
+/**
  * LWIP_EVENT_API and LWIP_CALLBACK_API: Only one of these should be set to 1.
  *     LWIP_EVENT_API==1: The user defines lwip_tcp_event() to receive all
  *         events (accept, sent, etc) that happen in the system.
